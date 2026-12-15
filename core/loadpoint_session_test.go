@@ -4,11 +4,13 @@ import (
 	"testing"
 	"time"
 
+	evbus "github.com/asaskevich/EventBus"
 	"github.com/benbjohnson/clock"
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/core/session"
 	"github.com/evcc-io/evcc/core/soc"
 	serverdb "github.com/evcc-io/evcc/db"
+	"github.com/evcc-io/evcc/tariff"
 	"github.com/evcc-io/evcc/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -380,4 +382,93 @@ func TestFinalizeSessionEnergy(t *testing.T) {
 		lp.session = &session.Session{}
 		assert.NotPanics(t, func() { lp.finalizeSessionEnergy() })
 	})
+}
+
+// A connection duration drop without status A splits the session: the old one is
+// persisted with its energy, the new one starts from zero.
+func TestSessionSplitOnConnectionDurationDrop(t *testing.T) {
+	for _, status := range []api.ChargeStatus{api.StatusB, api.StatusC} {
+		t.Run(string(status), func(t *testing.T) {
+			database, err := serverdb.New("sqlite", ":memory:")
+			require.NoError(t, err)
+			db, err := session.NewStore("foo", database)
+			require.NoError(t, err)
+
+			clock := clock.NewMock()
+			ctrl := gomock.NewController(t)
+			ch := api.NewMockCharger(ctrl)
+			ct := api.NewMockConnectionTimer(ctrl)
+
+			charger := struct {
+				api.Charger
+				api.ConnectionTimer
+			}{
+				ch, ct,
+			}
+
+			ch.EXPECT().Status().Return(status, nil)
+			ch.EXPECT().Enabled().AnyTimes().Return(true, nil)
+			ch.EXPECT().MaxCurrent(gomock.Any()).AnyTimes().Return(nil)
+			ct.EXPECT().ConnectionDuration().Return(5*time.Second, nil)
+
+			lp := &Loadpoint{
+				log:         util.NewLogger("foo"),
+				bus:         evbus.New(),
+				clock:       clock,
+				db:          db,
+				charger:     charger,
+				minCurrent:  minA,
+				maxCurrent:  maxA,
+				chargeMeter: newChargeMeter(&Null{}), // silence nil panics
+				chargeRater: &Null{},                 // silence nil panics
+				chargeTimer: &Null{},                 // silence nil panics
+				wakeUpTimer: NewTimer(),              // silence nil panics
+			}
+
+			// createSession reads the site's tariffs
+			lp.Prepare(&Site{log: util.NewLogger("site"), tariffs: &tariff.Tariffs{}}, nil, nil, nil)
+
+			// first vehicle: connected and charged 5 kWh
+			lp.enabled = true
+			lp.status = status
+			lp.connectedDuration = 10 * time.Minute
+			lp.connectedTime = clock.Now()
+			lp.createSession()
+			lp.updateSession(sessionStart(lp))
+			lp.energyMetrics.Update(5)
+			if status == api.StatusB {
+				// charging stopped earlier, which persisted the session
+				lp.stopSession()
+			}
+			old := lp.session
+			require.NotNil(t, old)
+
+			// second vehicle plugged in between two reads
+			clock.Add(time.Hour)
+			lp.Update(500, 0, nil, nil, false, false, 0, nil, nil, nil)
+			ctrl.Finish()
+
+			require.NotNil(t, lp.session)
+			assert.NotSame(t, old, lp.session, "new session")
+			assert.Zero(t, lp.session.ChargedEnergy)
+			assert.Zero(t, lp.GetChargedEnergy())
+
+			s, err := db.Sessions()
+			require.NoError(t, err)
+
+			switch status {
+			case api.StatusB:
+				// new session is persisted once charging starts
+				require.Len(t, s, 1)
+				assert.True(t, lp.session.Created.IsZero(), "new session not started")
+			case api.StatusC:
+				require.Len(t, s, 2)
+				assert.Equal(t, clock.Now(), s[0].Finished, "old session finished")
+				assert.Equal(t, clock.Now(), s[1].Created, "new session started")
+				assert.Zero(t, s[1].ChargedEnergy)
+			}
+			assert.Equal(t, old.ID, s[0].ID)
+			assert.InDelta(t, 5.0, s[0].ChargedEnergy, 1e-9, "old session energy")
+		})
+	}
 }

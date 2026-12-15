@@ -837,49 +837,85 @@ func TestPVDisablePhaseTimerHandover(t *testing.T) {
 }
 
 func TestConnectionDurationDropDetection(t *testing.T) {
-	clock := clock.NewMock()
-	ctrl := gomock.NewController(t)
-	ch := api.NewMockCharger(ctrl)
-	ct := api.NewMockConnectionTimer(ctrl)
-
-	charger := struct {
-		api.Charger
-		api.ConnectionTimer
+	tc := []struct {
+		name           string
+		prev, status   api.ChargeStatus
+		before, after  time.Duration
+		events         []string
+		newConnectTime bool
 	}{
-		ch, ct,
+		{"B->B drop", api.StatusB, api.StatusB, 10 * time.Minute, 5 * time.Second,
+			[]string{evVehicleDisconnect, evVehicleConnect}, true},
+		{"C->C drop", api.StatusC, api.StatusC, 10 * time.Minute, 5 * time.Second,
+			[]string{evChargeStop, evVehicleDisconnect, evVehicleConnect, evChargeStart}, true},
+		{"C->B drop", api.StatusC, api.StatusB, 10 * time.Minute, 5 * time.Second,
+			[]string{evChargeStop, evVehicleDisconnect, evVehicleConnect}, true},
+		{"B->B rising", api.StatusB, api.StatusB, 10 * time.Minute, 10*time.Minute + 30*time.Second,
+			nil, false},
+		{"C->C rising", api.StatusC, api.StatusC, 10 * time.Minute, 10*time.Minute + 30*time.Second,
+			nil, false},
 	}
 
-	ch.EXPECT().Status().Return(api.StatusB, nil)
-	ch.EXPECT().Enabled().AnyTimes().Return(true, nil)
-	ch.EXPECT().MaxCurrent(int64(minA)).Return(nil)
+	for _, tc := range tc {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := clock.NewMock()
+			ctrl := gomock.NewController(t)
+			ch := api.NewMockCharger(ctrl)
+			ct := api.NewMockConnectionTimer(ctrl)
 
-	lp := &Loadpoint{
-		log:         util.NewLogger("foo"),
-		bus:         evbus.New(),
-		clock:       clock,
-		charger:     charger,
-		minCurrent:  minA,
-		maxCurrent:  maxA,
-		chargeMeter: newChargeMeter(&Null{}), // silence nil panics
-		chargeRater: &Null{},                 // silence nil panics
-		chargeTimer: &Null{},                 // silence nil panics
-		wakeUpTimer: NewTimer(),              // silence nil panics
+			charger := struct {
+				api.Charger
+				api.ConnectionTimer
+			}{
+				ch, ct,
+			}
+
+			ch.EXPECT().Status().Return(tc.status, nil)
+			ch.EXPECT().Enabled().AnyTimes().Return(true, nil)
+			ch.EXPECT().MaxCurrent(gomock.Any()).AnyTimes().Return(nil)
+			ct.EXPECT().ConnectionDuration().Return(tc.after, nil)
+
+			lp := &Loadpoint{
+				log:         util.NewLogger("foo"),
+				bus:         evbus.New(),
+				clock:       clock,
+				charger:     charger,
+				minCurrent:  minA,
+				maxCurrent:  maxA,
+				chargeMeter: newChargeMeter(&Null{}), // silence nil panics
+				chargeRater: &Null{},                 // silence nil panics
+				chargeTimer: &Null{},                 // silence nil panics
+				wakeUpTimer: NewTimer(),              // silence nil panics
+			}
+
+			attachListeners(t, lp)
+
+			var events []string
+			for _, ev := range []string{evVehicleConnect, evVehicleDisconnect, evChargeStart, evChargeStop} {
+				require.NoError(t, lp.bus.Subscribe(ev, func() { events = append(events, ev) }))
+			}
+
+			connectedTime := clock.Now().Add(-tc.before)
+
+			lp.enabled = true
+			lp.status = tc.prev
+			lp.connectedDuration = tc.before
+			lp.connectedTime = connectedTime
+
+			lp.Update(500, 0, nil, nil, false, false, 0, nil, nil, nil)
+			ctrl.Finish()
+
+			assert.Equal(t, tc.events, events, "events")
+			assert.Equal(t, tc.status, lp.GetStatus(), "status")
+			assert.Equal(t, tc.after, lp.connectedDuration, "connectedDuration")
+
+			if tc.newConnectTime {
+				assert.Equal(t, clock.Now(), lp.connectedTime, "connectedTime")
+			} else {
+				assert.Equal(t, connectedTime, lp.connectedTime, "connectedTime")
+			}
+		})
 	}
-
-	attachListeners(t, lp)
-
-	connectedTime := clock.Now().Add(-10 * time.Minute)
-
-	lp.enabled = true
-	lp.status = api.StatusC
-	lp.connectedDuration = 10 * time.Minute
-	lp.connectedTime = connectedTime
-
-	ct.EXPECT().ConnectionDuration().Return(0*time.Second, nil)
-	lp.Update(500, 0, nil, nil, false, false, 0, nil, nil, nil)
-	ctrl.Finish()
-
-	assert.NotEqual(t, connectedTime, lp.connectedTime)
 }
 
 func TestWelcomeChargeExpires(t *testing.T) {
