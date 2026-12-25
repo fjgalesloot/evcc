@@ -73,6 +73,7 @@ func generate(out io.Writer) error {
 		reflect.TypeFor[api.ChargeRater](),
 		reflect.TypeFor[api.ChargerEx](),
 		reflect.TypeFor[api.ChargeState](),
+		reflect.TypeFor[api.ConnectionTimer](),
 		reflect.TypeFor[api.CurrentController](),
 		reflect.TypeFor[api.CurrentGetter](),
 		reflect.TypeFor[api.CurrentLimiter](),

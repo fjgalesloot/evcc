@@ -28,6 +28,9 @@ maxcurrent: # set maximum charge current in A
 #identify: # current RFID identifier
 #  source: const
 #  value: "1234567890"
+#connectionduration: # time since vehicle connect in s, a drop is treated as reconnect
+#  source: const
+#  value: 90
 #soc: # state of charge in %
 #  source: const
 #  value: 75

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/evcc-io/evcc/api"
 	"github.com/evcc-io/evcc/api/implement"
@@ -34,6 +35,7 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 		Status, Enable, Enabled, MaxCurrent plugin.Config
 		MaxCurrentMillis                    *plugin.Config
 		Identify, Phases1p3p, GetPhases     *plugin.Config
+		ConnectionDuration                  *plugin.Config // optional, seconds
 		Wakeup                              *plugin.Config
 		Soc                                 *plugin.Config
 		LimitSoc                            *plugin.Config
@@ -122,6 +124,19 @@ func NewConfigurableFromConfig(ctx context.Context, other map[string]any) (api.C
 		implement.Has(c, implement.Identifier(func() ([]string, error) {
 			id, err := identify()
 			return []string{id}, err
+		}))
+	}
+
+	// decorate connection timer; value in seconds since the vehicle was connected.
+	// A drop without status A in between is treated as a disconnect and reconnect.
+	connectionDuration, err := cc.ConnectionDuration.IntGetter(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connectionduration: %w", err)
+	}
+	if connectionDuration != nil {
+		implement.Has(c, implement.ConnectionTimer(func() (time.Duration, error) {
+			v, err := connectionDuration()
+			return time.Duration(v) * time.Second, err
 		}))
 	}
 
